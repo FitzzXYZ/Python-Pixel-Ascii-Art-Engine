@@ -134,6 +134,53 @@ def _load_assets():
     rg_freq = (rng.integers(6, 13, 20) * OMEGA_LOOP).astype(np.float32)
     rg_phase = rng.uniform(0.0, TWO_PI, 20).astype(np.float32)
 
+    # Articulated Übel character layers standing beneath left sakura canopy (`x=52, foot_y=216`, canvas 52x92 from 2x 104x184 rig).
+    ub_names = ("legs", "larm", "torso", "head", "pony", "spear")
+    ub_tbl = data["ub_part_meta"]
+    ub_parts = tuple(
+        (
+            Image.fromarray(data[f"ub_part_{nm}"], "RGBA"),
+            int(ub_tbl[idx, 0]),
+            int(ub_tbl[idx, 1]),
+            ub_tbl[idx, 2] * 0.1,
+            ub_tbl[idx, 3] * 0.1,
+        )
+        for idx, nm in enumerate(ub_names)
+    )
+    ub_gem_2x = (float(data["ub_gem_2x"][0]), float(data["ub_gem_2x"][1]))
+    uw, uh = 52, 92
+    ub_cx, ub_foot = 47, 216
+    ub_x0, ub_y0 = ub_cx - uw // 2, ub_foot - 89
+    ub_x1, ub_y1 = ub_x0 + uw, ub_y0 + uh
+    ub_canvas_2x = Image.new("RGBA", (uw * 2, uh * 2), (0, 0, 0, 0))
+    ub_patch_x = XX[ub_y0:ub_y1, ub_x0:ub_x1]
+    ub_patch_y = YY[ub_y0:ub_y1, ub_x0:ub_x1]
+    ub_wave_a = (ub_patch_x * 0.16 + ub_patch_y * 0.11).astype(np.float32)
+    ub_wave_b = (ub_patch_x * 0.09 - ub_patch_y * 0.14).astype(np.float32)
+    ub_top_bias = np.clip(1.0 - (ub_patch_y - float(ub_y0)) / 56.0, 0.0, 1.0)[..., None].astype(np.float32)
+    ub_lx = np.arange(uw, dtype=np.float32)[None, :]
+    ub_ly = np.arange(uh, dtype=np.float32)[:, None]
+    # Vertical canopy-shelter weight (1.0 under branches down to soft ambient transition near feet)
+    ub_canopy_shelter = np.clip(1.0 - (ub_patch_y - 135.0) / 145.0, 0.44, 0.96)[..., None].astype(np.float32)
+
+    # Ground contact AO under boots + directional oblique cast shadow onto shaded road.
+    ub_a_rest = (data["ubel_rgba"][:, :, 3].astype(np.float32) / 255.0)
+    sh_y0, sh_y1 = 208, min(H, 227)
+    sh_x0, sh_x1 = max(0, ub_x0 - 16), min(W, ub_x1 + 2)
+    cast = np.zeros((sh_y1 - sh_y0, sh_x1 - sh_x0), dtype=np.float32)
+    oy_fg, ox_fg = np.where(ub_a_rest > 0.35)
+    h_up = (89.0 - oy_fg).astype(np.float32)
+    rx_s = np.round(ub_x0 + ox_fg - h_up * 0.28).astype(np.int32) - sh_x0
+    ry_s = np.round(ub_foot + h_up * 0.11).astype(np.int32) - sh_y0
+    ok_s = (rx_s >= 0) & (rx_s < cast.shape[1]) & (ry_s >= 0) & (ry_s < cast.shape[0])
+    cast[ry_s[ok_s], rx_s[ok_s]] = 1.0
+    cy_g, cx_g = np.mgrid[sh_y0:sh_y1, sh_x0:sh_x1].astype(np.float32)
+    # Soft dual-sole contact occlusion right beneath her planted crossing boots
+    contact = np.exp(-(((cx_g - (ub_x0 + 21.5)) / 7.5) ** 2 + ((cy_g - 215.5) / 2.1) ** 2))
+    cast = np.maximum(cast * 0.48, contact * 0.95)
+    cast = (cast + np.pad(cast, 1, mode="edge")[:-2, 1:-1] + np.pad(cast, 1, mode="edge")[2:, 1:-1]
+            + np.pad(cast, 1, mode="edge")[1:-1, :-2] + np.pad(cast, 1, mode="edge")[1:-1, 2:]) * 0.2
+
     audio_path = os.path.join(here, "sakura_audio.wav")
 
     return {
@@ -179,6 +226,22 @@ def _load_assets():
         "rg_y": rg_y,
         "rg_freq": rg_freq,
         "rg_phase": rg_phase,
+        "ub_box": (ub_x0, ub_y0, ub_x1, ub_y1),
+        "ub_size": (uw, uh),
+        "ub_parts": ub_parts,
+        "ub_canvas_2x": ub_canvas_2x,
+        "ub_gem_2x": ub_gem_2x,
+        "ub_px": ub_patch_x,
+        "ub_py": ub_patch_y,
+        "ub_wa": ub_wave_a,
+        "ub_wb": ub_wave_b,
+        "ub_top_bias": ub_top_bias,
+        "ub_lx": ub_lx,
+        "ub_ly": ub_ly,
+        "ub_shelter": ub_canopy_shelter,
+        "ub_sh_box": (sh_x0, sh_y0, sh_x1, sh_y1),
+        "ub_shadow": cast[..., None].astype(np.float32),
+        "ub_contact": contact[..., None].astype(np.float32),
         "audio_path": audio_path if os.path.exists(audio_path) else None,
     }
 
@@ -497,6 +560,137 @@ def pass_train(img, t, gold):
             off_m = np.exp(-d2 / 2.2)[..., None] * 0.45 * (1.0 - act_w)
             patch[:] = patch * (1.0 - off_m) + np.array([86.0, 34.0, 36.0], np.float32) * off_m
 
+    return img, chime_env, phase_w
+
+
+def _idle_wave(p, a, peak, b):
+    """Smooth bump returning 0 outside [a, b] and 1 at peak for seamless periodic idle cues."""
+    if p <= a or p >= b:
+        return 0.0
+    if p < peak:
+        u = (p - a) / (peak - a)
+    else:
+        u = (b - p) / (b - peak)
+    return u * u * (3.0 - 2.0 * u)
+
+
+def draw_ubel(img, t, gold, chime_env, phase_w):
+    """Articulated Übel standing beneath sakura canopy with multi-motion idle animation & cohesive tree shading."""
+    p = t % LOOP
+
+    # 1. Grounded contact occlusion + time-of-day directional shadow under sakura tree
+    sx0, sy0, sx1, sy1 = ASSETS["ub_sh_box"]
+    sh_str = ASSETS["ub_contact"] * (0.42 - 0.14 * gold) + ASSETS["ub_shadow"] * (0.14 + 0.16 * gold)
+    img[sy0:sy1, sx0:sx1] *= 1.0 - sh_str * np.array([1.06, 1.01, 0.90], np.float32)
+
+    # 2. Periodic multi-part idle choreography (breathing, weight shift, look-around, spear rock, wind gusts)
+    gust = 0.0
+    if 2.1 <= p <= 8.4:
+        gust = math.sin(((p - 2.1) / 6.3) * math.pi)
+    elif 15.0 <= p <= 20.4:
+        gust = -math.sin(((p - 15.0) / 5.4) * math.pi)
+
+    breath = 0.5 - 0.5 * math.cos(t * (5.0 * OMEGA_LOOP))
+    hip_dx = 1.75 * math.sin(t * (2.0 * OMEGA_LOOP))
+    torso_dy = -1.55 * breath
+    torso_deg = -1.9 * math.sin(t * (2.0 * OMEGA_LOOP))
+
+    # Curious head tilts/glances: peeking at sakura petals & incoming tram (day), admiring sunset, glancing dusk train
+    ev_day = _idle_wave(p, 1.2, 3.3, 5.4) * 7.2 - _idle_wave(p, 5.3, 7.0, 8.8) * 4.8
+    ev_sun = _idle_wave(p, 10.4, 12.4, 14.5) * 5.8
+    ev_dusk = -_idle_wave(p, 15.4, 17.6, 20.0) * 6.4
+    head_deg = 1.9 * math.sin(t * (3.0 * OMEGA_LOOP) + 0.4) + ev_day + ev_sun + ev_dusk
+    head_dx = -0.22 * (ev_day + ev_sun + ev_dusk)
+
+    arm_deg = 4.2 * math.sin(t * (2.0 * OMEGA_LOOP) - 0.55) + 2.6 * math.sin(t * (5.0 * OMEGA_LOOP) + 0.9) + gust * 4.0
+    spear_shift = _idle_wave(p, 1.8, 3.6, 5.6) * 5.8 + _idle_wave(p, 16.0, 18.0, 20.2) * 4.8 - _idle_wave(p, 9.6, 12.0, 14.4) * 3.2
+    spear_deg = -2.4 * math.sin(t * (2.0 * OMEGA_LOOP) + 0.35) + spear_shift + torso_deg * 0.45
+    pony_deg = 4.8 * math.sin(t * (4.0 * OMEGA_LOOP) + 0.7) - head_deg * 0.45 + gust * 12.5
+
+    # 3. Compose sharp 2x articulated rig on reused canvas then single clean BOX downsample
+    canvas = ASSETS["ub_canvas_2x"]
+    canvas.paste((0, 0, 0, 0), (0, 0, canvas.width, canvas.height))
+    parts = ASSETS["ub_parts"]
+
+    offsets_rot = (
+        (0.0, hip_dx * 0.18, 0.0),                               # subtle thigh weight shift while boots stay anchored
+        (arm_deg, hip_dx, torso_dy * 0.8),                       # free left arm swinging smoothly behind skirt
+        (torso_deg, hip_dx, torso_dy),                           # torso + choker + pleated skirt
+        (head_deg, hip_dx * 0.9 + head_dx, torso_dy * 1.05),     # head crown
+    )
+    for idx_p, ((im, ox, oy, px, py), (deg, dx, dy)) in enumerate(zip(parts[:4], offsets_rot)):
+        if idx_p == 0 and abs(dx) > 0.08:
+            # Anchor lower boots firmly while flexing only upper thigh region slightly
+            rim = im
+            canvas.alpha_composite(rim, (ox, oy))
+        else:
+            rim = im.rotate(deg, Image.Resampling.BILINEAR, False, (px - ox, py - oy)) if abs(deg) > 0.08 else im
+            canvas.alpha_composite(rim, (int(round(ox + dx)), int(round(oy + dy))))
+
+    # Ponytail anchored rigidly to rotated hair tie on head crown + independent swing
+    _, _, _, hx_n, hy_n = parts[3]
+    im_p, ox_p, oy_p, tx_0, ty_0 = parts[4]
+    rad_h = math.radians(-head_deg)
+    ch, sh_r = math.cos(rad_h), math.sin(rad_h)
+    rx = (tx_0 - hx_n) * ch - (ty_0 - hy_n) * sh_r - (tx_0 - hx_n)
+    ry = (tx_0 - hx_n) * sh_r + (ty_0 - hy_n) * ch - (ty_0 - hy_n)
+    p_rot = head_deg + pony_deg
+    rim_p = im_p.rotate(p_rot, Image.Resampling.BILINEAR, False, (tx_0 - ox_p, ty_0 - oy_p)) if abs(p_rot) > 0.08 else im_p
+    canvas.alpha_composite(rim_p, (int(round(ox_p + hip_dx * 0.9 + head_dx + rx)), int(round(oy_p + torso_dy * 1.05 + ry))))
+
+    # Right arm + gloved hand + halberd spear topmost
+    im_s, ox_s, oy_s, sx_p, sy_p = parts[5]
+    rim_s = im_s.rotate(spear_deg, Image.Resampling.BILINEAR, False, (sx_p - ox_s, sy_p - oy_s)) if abs(spear_deg) > 0.08 else im_s
+    sx_off = hip_dx * 0.95
+    sy_off = torso_dy * 1.08
+    canvas.alpha_composite(rim_s, (int(round(ox_s + sx_off)), int(round(oy_s + sy_off))))
+
+    sp1 = np.asarray(canvas.resize(ASSETS["ub_size"], Image.Resampling.BOX), dtype=np.float32)
+    rgb_w = sp1[:, :, :3].copy()
+    alpha_w = sp1[:, :, 3:4] / 255.0
+
+    # 4. Seamless under-tree atmospheric integration (cool sakura canopy shade + drifting dappled leaf sunlight!)
+    breeze_u = np.sin(ASSETS["ub_wa"] - t * (8.0 * OMEGA_LOOP)) * np.cos(ASSETS["ub_wb"] + t * (5.0 * OMEGA_LOOP))
+    sun_fleck = np.clip((breeze_u + 0.12) * 0.82, 0.0, 1.0)[..., None] * (1.0 - 0.58 * gold)
+    day_shade = np.array([0.78, 0.82, 0.92], np.float32) * (1.0 - 0.12 * ASSETS["ub_shelter"]) + sun_fleck * np.array([0.22, 0.19, 0.10], np.float32)
+    sunset_shade = np.array([0.72, 0.65, 0.82], np.float32) * (1.0 - 0.10 * ASSETS["ub_shelter"])
+    amb_mul = day_shade * (1.0 - gold) + sunset_shade * gold
+    amb_lift = np.array([10.0, 13.0, 22.0], np.float32) * (1.0 - gold) + np.array([18.0, 10.0, 22.0], np.float32) * gold
+    rgb_w = rgb_w * amb_mul + amb_lift * (1.0 - rgb_w / 285.0)
+
+    # 5. Dynamic right-edge horizon golden rim light + red crossing lamp bounce + tracked emerald spear jewel glow
+    a_bin = (sp1[:, :, 3] > 95).astype(np.float32)
+    rim_r = np.zeros_like(a_bin)
+    rim_r[:, :-1] = np.clip(a_bin[:, :-1] - a_bin[:, 1:], 0.0, 1.0)
+    rim_top = np.zeros_like(a_bin)
+    rim_top[1:, :] = np.clip(a_bin[1:, :] - a_bin[:-1, :], 0.0, 1.0)
+
+    if gold > 0.02:
+        sun_rim = np.clip(rim_r * 0.88 + rim_top * 0.55, 0.0, 1.0)[..., None] * ASSETS["ub_shelter"]
+        rgb_w += sun_rim * (np.array([64.0, 38.0, 12.0], np.float32) * gold)
+
+    red_bounce = chime_env * (0.65 * phase_w + 0.35 * (1.0 - phase_w)) * (0.42 + 0.58 * gold)
+    if red_bounce > 0.02:
+        rgb_w += np.clip(rim_r * 0.90 + rim_top * 0.45, 0.0, 1.0)[..., None] * ASSETS["ub_top_bias"] * (np.array([28.0, 6.0, 5.0], np.float32) * red_bounce)
+
+    # Track rotated trident jewel center cleanly at 1x for crisp glowing emerald crystal shimmer
+    gx2, gy2 = ASSETS["ub_gem_2x"]
+    rad_s = math.radians(-spear_deg)
+    cs, sn = math.cos(rad_s), math.sin(rad_s)
+    gx_1x = ((gx2 - sx_p) * cs - (gy2 - sy_p) * sn + sx_p + sx_off) * 0.5
+    gy_1x = ((gx2 - sx_p) * sn + (gy2 - sy_p) * cs + sy_p + sy_off) * 0.5
+    ux0, uy0, ux1, uy1 = ASSETS["ub_box"]
+    ly_g = ASSETS["ub_ly"] - gy_1x
+    lx_g = ASSETS["ub_lx"] - gx_1x
+    gem_d2 = lx_g * lx_g + ly_g * ly_g
+    gem_glow = (np.exp(-gem_d2 / 1.45) * a_bin)[..., None] * (0.68 + 0.32 * math.sin(t * (9.0 * OMEGA_LOOP))) * (0.55 + 0.65 * gold)
+    rgb_w += gem_glow * np.array([24.0, 74.0, 44.0], np.float32)
+
+    # 6. Soft 1px optical edge light-wrap matching background plate
+    patch = img[uy0:uy1, ux0:ux1]
+    edge_soft = ((alpha_w > 0.06) & (alpha_w < 0.72)).astype(np.float32) * 0.18
+    rgb_final = np.clip(rgb_w * (1.0 - edge_soft) + patch * edge_soft, 0.0, 255.0)
+    img[uy0:uy1, ux0:ux1] = patch * (1.0 - alpha_w) + rgb_final * alpha_w
     return img
 
 
@@ -605,7 +799,8 @@ def sakura_crossing(img, t, gold):
     """sea, train, sakura & dusk"""
     img = sky_and_sunset(img, t, gold)
     img = ocean_and_surf(img, t, gold)
-    img = pass_train(img, t, gold)
+    img, chime_env, phase_w = pass_train(img, t, gold)
+    img = draw_ubel(img, t, gold, chime_env, phase_w)
     return sakura_and_glow(img, t, gold)
 
 
@@ -759,6 +954,11 @@ def self_check():
     assert np.mean(np.abs(f_trn[115:150, 82:146] - f_day[115:150, 82:146])) > 40.0, "day train not visible"
     assert np.mean(f_sun[40:100, 90:150, 0] - f_sun[40:100, 90:150, 2]) > 25.0, "sunset not active"
     assert np.mean(np.abs(f_dusk_trn[115:150, 82:146] - f_sun[115:150, 82:146])) > 30.0, "dusk train not visible"
+    ux0, uy0, ux1, uy1 = ASSETS["ub_box"]
+    assert ux1 <= 90 and float(ASSETS["ub_contact"].max()) > 0.5, "ubel not placed under sakura canopy"
+    assert np.mean(np.abs(f_day[165:216, ux0 + 14 : ux1 - 12] - ASSETS["day"][165:216, ux0 + 14 : ux1 - 12])) > 18.0, "ubel sprite not visible"
+    f_idle_tilt = render_frame(3.3)
+    assert np.mean(np.abs(f_idle_tilt[uy0:uy1, ux0:ux1] - f_day[uy0:uy1, ux0:ux1])) > 8.0, "ubel idle animation not active"
     assert np.mean(np.abs(render_frame(LOOP - 0.01) - render_frame(0.0))) < 1.2, "loop wrap discontinuity"
     assert ASSETS["audio_path"] is not None, "sakura_audio.wav missing"
     assert dots_max[-1].size == (824, 869)
