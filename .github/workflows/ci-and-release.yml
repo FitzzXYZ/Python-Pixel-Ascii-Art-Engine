@@ -1,0 +1,43 @@
+name: CI & Portable Windows EXE
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+      - name: Run self-checks
+        run: |
+          python pixel_ascii_studio.py --check
+          python sakura_crossing.py --check
+
+  build-exe:
+    needs: check
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt pyinstaller
+      - name: Build portable Windows EXE
+        run: pwsh -ExecutionPolicy Bypass -File build_exe.ps1
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PixelAsciiStudio-Windows
+          path: dist/PixelAsciiStudio.exe
