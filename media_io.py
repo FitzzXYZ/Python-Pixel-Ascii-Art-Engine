@@ -2,6 +2,7 @@
 
 import atexit
 import ctypes
+import hashlib
 import json
 import os
 import shutil
@@ -771,15 +772,28 @@ def _ps_q(s: str) -> str:
     return "'" + s.replace("'", "''") + "'"
 
 
+_MF_DLL_PATH = os.path.join(
+    tempfile.gettempdir(),
+    f"pixascii_mf_{hashlib.sha256(_MF_CSHARP.encode('utf-8')).hexdigest()[:12]}.dll",
+)
+
+
 def _write_mf_runner(tmp_dir: str, body: str) -> str:
-    cs_path = os.path.join(tmp_dir, "mf_engine.cs")
+    """Create lightweight PS runner that reuses the SHA-256 cached MfEngine.dll across calls."""
     ps_path = os.path.join(tmp_dir, "run.ps1")
+    cs_path = os.path.join(tmp_dir, "mf_engine.cs")
     with open(cs_path, "w", encoding="utf-8") as f:
         f.write(_MF_CSHARP)
     ps_script = (
         "$ErrorActionPreference = 'Stop'\n"
-        f"$code = Get-Content -Raw -LiteralPath {_ps_q(cs_path)}\n"
-        "Add-Type -TypeDefinition $code\n"
+        f"$dll = {_ps_q(_MF_DLL_PATH)}\n"
+        "if (-not (Test-Path -LiteralPath $dll)) {\n"
+        f"    $code = Get-Content -Raw -LiteralPath {_ps_q(cs_path)}\n"
+        "    $tmpDll = Join-Path ([System.IO.Path]::GetDirectoryName($dll)) (([System.IO.Path]::GetFileNameWithoutExtension($dll)) + '.' + $PID + '.tmp.dll')\n"
+        "    Add-Type -TypeDefinition $code -OutputAssembly $tmpDll\n"
+        "    try { Move-Item -LiteralPath $tmpDll -Destination $dll -Force } catch { if (Test-Path -LiteralPath $tmpDll) { Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue } }\n"
+        "}\n"
+        "Add-Type -Path $dll\n"
         f"{body}\n"
     )
     with open(ps_path, "w", encoding="utf-8") as f:
@@ -896,7 +910,7 @@ def _compute_audio_envelope(wav_path: str | None, env_fps: int = 30) -> np.ndarr
         return None
 
 
-def load_image(path: str, max_dim: int = 360, max_frames: int = 480) -> MediaClip:
+def load_image(path: str, max_dim: int = 540, max_frames: int = 480) -> MediaClip:
     """Load static or animated image (PNG/JPG/WEBP/GIF/BMP) as RGB uint8 frames."""
     with Image.open(path) as im:
         src_size = im.size
@@ -972,7 +986,7 @@ def _load_video_ffmpeg(abs_path: str, tmp_dir: str, max_dim: int, max_frames: in
     )
 
 
-def load_video(path: str, max_dim: int = 280, max_frames: int = 5400, target_fps: float = 30.0) -> MediaClip:
+def load_video(path: str, max_dim: int = 480, max_frames: int = 5400, target_fps: float = 30.0) -> MediaClip:
     """Decode video frames into disk-backed memmap (near-zero RAM even for long clips) + PCM WAV audio."""
     abs_path = os.path.abspath(path)
     tmp_dir = tempfile.mkdtemp(prefix="pixascii_")
@@ -1036,17 +1050,17 @@ def load_video(path: str, max_dim: int = 280, max_frames: int = 5400, target_fps
     )
 
 
-def load_media(path: str, max_dim: int = 280, max_frames: int = 5400, target_fps: float = 30.0) -> MediaClip:
+def load_media(path: str, max_dim: int = 480, max_frames: int = 5400, target_fps: float = 30.0) -> MediaClip:
     """Auto-detect image vs video and load into a MediaClip."""
     if not os.path.isfile(path):
         raise FileNotFoundError(f"File not found: {path}")
     ext = os.path.splitext(path)[1].lower()
     if ext in IMAGE_EXTS:
-        return load_image(path, max_dim=max(360, max_dim), max_frames=min(600, max_frames) if max_frames > 0 else 600)
+        return load_image(path, max_dim=max(540, max_dim), max_frames=min(600, max_frames) if max_frames > 0 else 600)
     if ext in VIDEO_EXTS:
         return load_video(path, max_dim=max_dim, max_frames=max_frames, target_fps=target_fps)
     try:
-        return load_image(path, max_dim=max(360, max_dim), max_frames=600)
+        return load_image(path, max_dim=max(540, max_dim), max_frames=600)
     except Exception:
         return load_video(path, max_dim=max_dim, max_frames=max_frames, target_fps=target_fps)
 
@@ -1055,11 +1069,13 @@ class MP4Writer:
     """Streaming H.264 + AAC MP4 writer via native Windows IMFSinkWriter (or ffmpeg fallback)."""
 
     def __init__(self, out_path: str, width: int, height: int, fps: int = 24,
-                 audio_wav: str | None = None, bitrate: int = 5_000_000):
+                 audio_wav: str | None = None, bitrate: int | None = None):
         # 16-pixel H.264 macroblock alignment prevents Media Foundation stride padding shear across all players.
         self.width = max(16, ((int(width) + 8) // 16) * 16)
         self.height = max(16, ((int(height) + 8) // 16) * 16)
         self.fps = max(1, int(round(fps)))
+        if bitrate is None:
+            bitrate = max(2_500_000, min(14_000_000, int(self.width * self.height * self.fps * 0.28)))
         self.out_path = os.path.abspath(out_path)
         self.tmp_dir = tempfile.mkdtemp(prefix="pixmp4_")
         _TEMP_DIRS.append(self.tmp_dir)
@@ -1223,7 +1239,7 @@ class WebcamStream:
             _TEMP_DIRS.remove(self.tmp_dir)
 
 
-def open_webcam_clip(device_index: int = 0, max_dim: int = 240) -> MediaClip:
+def open_webcam_clip(device_index: int = 0, max_dim: int = 360) -> MediaClip:
     """Wrap live WebcamStream in a standard MediaClip for zero-friction Studio playback."""
     cam = WebcamStream(device_index=device_index, max_dim=max_dim, mirror=True)
     fr = cam.latest()
