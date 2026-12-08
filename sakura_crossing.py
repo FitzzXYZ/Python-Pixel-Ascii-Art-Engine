@@ -85,16 +85,24 @@ def _load_assets():
     vignette = np.clip(1.0 - 0.04 * (vx_n * vx_n + vy_n * vy_n), 0.94, 1.0)[..., None].astype(np.float32)
 
     rng = np.random.default_rng(2026)
-    # Periodic sparkle frequencies (integer cycles per LOOP for zero-seam wrap)
-    sp_x = np.concatenate([rng.uniform(18, 206, 14), rng.uniform(78, 146, 16)]).astype(np.float32)
-    sp_y = np.concatenate([rng.uniform(127, 148, 14), rng.uniform(126, 148, 16)]).astype(np.float32)
-    sp_ix = np.clip(np.round(sp_x).astype(np.int32), 2, W - 3)
-    sp_iy = np.clip(np.round(sp_y).astype(np.int32), 126, 150)
-    sp_valid = water_mask[sp_iy - 125, sp_ix] > 0.6
-    sp_ix, sp_iy = sp_ix[sp_valid], sp_iy[sp_valid]
-    sp_freq = (rng.integers(8, 18, len(sp_ix)) * OMEGA_LOOP).astype(np.float32)
-    sp_phase = rng.uniform(0.0, TWO_PI, len(sp_ix)).astype(np.float32)
-    sp_sun = np.array([0.0] * min(14, len(sp_ix)) + [1.0] * max(0, len(sp_ix) - 14), dtype=np.float32)[: len(sp_ix)]
+    # Realistic perspective sea-plane coordinates, cellular breaking-foam texture & Fresnel curve.
+    oy = YY[125:152]
+    ox = XX[125:152]
+    ocean_depth = np.clip((oy - 125.0) / 26.0, 0.0, 1.0).astype(np.float32)
+    dist_z = (1.0 / (0.095 + 0.905 * ocean_depth)).astype(np.float32)
+    world_z = (dist_z * 6.5).astype(np.float32)
+    world_x = (((ox - 108.0) / 108.0) * dist_z * 11.5).astype(np.float32)
+    fresnel_base = np.clip(0.11 + 0.72 * ((1.0 - ocean_depth) ** 2.3), 0.11, 0.83)[..., None].astype(np.float32)
+    ocean_feather = (np.clip(ocean_depth / 0.10, 0.0, 1.0) * water_mask).astype(np.float32)
+    chop_fade = np.clip(ocean_depth / 0.18, 0.35, 1.0).astype(np.float32)
+    shore_mask = np.clip((ocean_depth - 0.50) / 0.50, 0.0, 1.0).astype(np.float32)
+
+    foam_raw = rng.uniform(0.0, 1.0, (32, 128)).astype(np.float32)
+    fn = np.fft.rfft2(foam_raw)
+    fn *= np.exp(-((np.fft.fftfreq(32)[:, None] * 6.5) ** 2 + (np.fft.rfftfreq(128)[None, :] * 20.0) ** 2))
+    foam_tex = np.fft.irfft2(fn, s=(32, 128)).astype(np.float32)
+    foam_tex = np.clip((foam_tex - foam_tex.mean()) / max(float(foam_tex.std()), 1e-5) * 0.35 + 0.52, 0.0, 1.0).astype(np.float32)
+    foam_tx = (np.arange(W, dtype=np.int32) & 127)[None, :]
 
     # Periodic petal velocities: integer wrap cycles across (W+10, H+10) every LOOP seconds
     n_pet = 58
@@ -149,6 +157,15 @@ def _load_assets():
         "sky_mask": sky_mask,
         "canopy_sway": canopy_sway[:104, :128].copy(),
         "water_mask": water_mask,
+        "ocean_depth": ocean_depth,
+        "world_x": world_x,
+        "world_z": world_z,
+        "fresnel_base": fresnel_base,
+        "ocean_feather": ocean_feather,
+        "chop_fade": chop_fade,
+        "shore_mask": shore_mask,
+        "foam_tex": foam_tex,
+        "foam_tx": foam_tx,
         "shadow_mask": shadow_mask[184:, :].copy(),
         "sun_ang": sun_ang,
         "sun_dist": sun_dist,
@@ -156,11 +173,6 @@ def _load_assets():
         "lamp_halo": lamp_halo,
         "flare_rgb": flare_rgb,
         "vignette": vignette,
-        "sp_ix": sp_ix,
-        "sp_iy": sp_iy,
-        "sp_freq": sp_freq,
-        "sp_phase": sp_phase,
-        "sp_sun": sp_sun,
         "petals": petals,
         "bokeh_petals": bokeh_petals,
         "rg_x": rg_x,
@@ -303,42 +315,75 @@ def sky_and_sunset(img, t, gold):
     return img
 
 
+_OCEAN_OCTAVES = (
+    (0.12, 1.85, 16.0, 0.42, 0.0),   # main incoming shoreward swell
+    (-0.26, 2.75, 22.0, 0.28, 1.4),  # oblique coastal wind sea
+    (0.34, 4.10, 29.0, 0.18, 2.7),   # crossing wind chop
+    (-0.52, 6.20, 38.0, 0.11, 0.8),  # fine capillary ripples
+    (0.68, 8.90, 47.0, 0.07, 4.1),   # micro-facets for pinpoint sun sparkles
+)
+
+
 def ocean_and_surf(img, t, gold):
-    """Loop-periodic Shonan waves, shoreline surf pulse, sun-path & diamond water sparkles."""
-    wm = ASSETS["water_mask"]
+    """Physically-based Fresnel sky reflection, directional wave normals, SSS, glitter & breaking foam."""
+    sea = img[125:152]
+    wx, wz = ASSETS["world_x"], ASSETS["world_z"]
+    depth = ASSETS["ocean_depth"]
     ox = XX[125:152]
-    oy = YY[125:152]
-    depth = (oy - 125.0) / 27.0
 
-    wave = np.sin(oy * 2.35 - t * (17.0 * OMEGA_LOOP) + np.sin(ox * 0.24 + t * (4.0 * OMEGA_LOOP)) * 1.55)
-    surf = np.exp(-((((depth * 1.85 - t * (5.0 / LOOP)) % 1.0) - 0.24) / 0.055) ** 2) * (0.35 + 0.65 * depth)
-    w_col = np.array([5.5, 8.5, 11.0], np.float32) * (1.0 - 0.45 * gold) + np.array([12.0, 7.0, 2.0], np.float32) * gold
-    surf_col = np.array([22.0, 26.0, 28.0], np.float32) * (1.0 - 0.5 * gold) + np.array([30.0, 21.0, 10.0], np.float32) * (0.5 * gold)
+    eta = np.zeros_like(wx)
+    sl_x = np.zeros_like(wx)
+    sl_z = np.zeros_like(wx)
+    for kx, kz, w_m, amp, ph in _OCEAN_OCTAVES:
+        arg = wx * kx + wz * kz - t * (w_m * OMEGA_LOOP) + ph
+        cv = np.cos(arg) * amp
+        eta += np.sin(arg) * amp
+        sl_x += cv * kx
+        sl_z += cv * kz
+    sl_x *= ASSETS["chop_fade"]
+    sl_z *= ASSETS["chop_fade"]
 
-    sun_delta = 0.0
-    if gold > 0.08:
-        path = np.exp(-((ox - 111.0) / (9.0 + 13.0 * depth)) ** 2)
-        glint = np.clip(wave * 0.5 + 0.5, 0.0, 1.0) ** 1.6
-        sun_delta = (path * glint * gold)[..., None] * np.array([26.0, 18.0, 6.0], np.float32)
+    # Reflect actual sky band above horizon tilted physically by surface normal slope.
+    sky_ref_row = img[124:125]
+    sky_up_row = img[106:107]
+    tilt = np.clip(0.5 - sl_z * 0.24, 0.0, 1.0)[..., None]
+    sky_ref = sky_up_row * (1.0 - tilt) + sky_ref_row * tilt
 
-    img[125:152] += (wave[..., None] * w_col + surf[..., None] * surf_col + sun_delta) * wm[..., None]
+    # Beer-Lambert sapphire absorption -> shallow emerald-turquoise body & backlit wave translucency.
+    deep_abs = np.array([22.0, 92.0, 172.0], np.float32) * (1.0 - gold) + np.array([34.0, 52.0, 98.0], np.float32) * gold
+    shallow_col = np.array([40.0, 168.0, 188.0], np.float32) * (1.0 - gold) + np.array([102.0, 88.0, 86.0], np.float32) * gold
+    water_body = deep_abs * (1.0 - depth[..., None] * 0.55) + shallow_col * (depth[..., None] * 0.55)
 
-    # Vectorized 4-point `+` water star-glints (periodic on LOOP)
-    sp_ix, sp_iy = ASSETS["sp_ix"], ASSETS["sp_iy"]
-    tw = np.sin(t * ASSETS["sp_freq"] + ASSETS["sp_phase"])
-    amp = np.clip((tw - 0.25) / 0.75, 0.0, 1.0) * (1.0 - ASSETS["sp_sun"] * (1.0 - gold))
-    act = amp > 0.04
-    if np.any(act):
-        c_glint = np.array([235.0, 252.0, 255.0], np.float32) * (1.0 - gold) + np.array([255.0, 248.0, 224.0], np.float32) * gold
-        ix, iy, a_c = sp_ix[act], sp_iy[act], np.minimum(0.95, amp[act] * 0.95)[:, None]
-        img[iy, ix] = img[iy, ix] * (1.0 - a_c) + c_glint * a_c
-        a_arm = a_c * 0.46
-        for dy_a, dx_a in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            ny, nx = iy + dy_a, ix + dx_a
-            ok = wm[ny - 125, nx] > 0.4
-            if np.any(ok):
-                img[ny[ok], nx[ok]] = img[ny[ok], nx[ok]] * (1.0 - a_arm[ok]) + c_glint * a_arm[ok]
+    sss = np.clip(np.maximum(0.0, eta) * (0.35 + 0.65 * depth) * (0.65 - 0.35 * np.tanh(sl_z * 0.4)), 0.0, 1.0)[..., None]
+    sss_col = np.array([22.0, 98.0, 96.0], np.float32) * (1.0 - gold) + np.array([72.0, 44.0, 16.0], np.float32) * gold
 
+    fresnel = np.clip(ASSETS["fresnel_base"] + sl_z[..., None] * (-0.075), 0.06, 0.90)
+    phys_sea = water_body * (1.0 - fresnel) + sky_ref * fresnel + sss * sss_col * (1.0 - fresnel)
+
+    # Normal-aligned GGX-like sun glitter on tilted water facets (bright sunlit flecks in day, golden path at dusk).
+    target_sz = (1.52 - 1.08 * gold) + depth * 0.88
+    target_sx = -wx * 0.14
+    err2 = ((sl_z - target_sz) * 0.52) ** 2 + ((sl_x - target_sx) * 1.45) ** 2
+    spec_lobe = np.exp(-err2 * (4.0 - 1.3 * gold))
+    pinpoint = np.clip((spec_lobe - (0.50 - 0.10 * gold)) / 0.50, 0.0, 1.0) ** 2.3
+    sheen = (spec_lobe ** 1.3) * np.exp(-(wx / (3.8 + 2.2 * depth)) ** 2)
+    sun_col = np.array([248.0, 252.0, 255.0], np.float32) * (1.0 - gold) + np.array([255.0, 214.0, 138.0], np.float32) * gold
+    warm_haze = np.array([150.0, 220.0, 245.0], np.float32) * (1.0 - gold) + np.array([255.0, 162.0, 74.0], np.float32) * gold
+    phys_sea += pinpoint[..., None] * sun_col * (0.62 + 0.62 * gold) + sheen[..., None] * warm_haze * (0.11 + 0.34 * gold)
+
+    # Organic breaking whitewater surf + trailing cellular foam texture scrolled shoreward.
+    ty = np.clip((depth * 18.0 - t * (32.0 * 3.0 / LOOP)).astype(np.int32) & 31, 0, 31)
+    foam_cell = ASSETS["foam_tex"][ty, ASSETS["foam_tx"]]
+    phase_sh = (depth * 2.15 + 0.038 * np.sin(ox * 0.19 + t * (2.0 * OMEGA_LOOP)) - t * (6.0 / LOOP)) % 1.0
+    breaker = np.exp(-((phase_sh - 0.14) / 0.036) ** 2)
+    wash = np.exp(-((phase_sh - 0.25) / 0.088) ** 2) * foam_cell
+    foam_amt = np.clip((breaker * (0.45 + 0.65 * foam_cell) + wash * 0.72) * ASSETS["shore_mask"], 0.0, 0.92)[..., None]
+
+    foam_light = sky_ref_row * 0.45 + np.array([145.0, 152.0, 154.0], np.float32) * (1.0 - gold) + np.array([142.0, 108.0, 82.0], np.float32) * gold
+    phys_sea = phys_sea * (1.0 - foam_amt) + foam_light * foam_amt
+
+    w_eff = (ASSETS["ocean_feather"] * (0.76 - 0.08 * (1.0 - depth)))[..., None]
+    sea[:] = sea * (1.0 - w_eff) + phys_sea * w_eff
     return img
 
 
@@ -888,7 +933,7 @@ def main():
             state["next_tick"] = now_end
         else:
             state["next_tick"] += step
-        delay = max(1, int((state["next_tick"] - now_end) * 1000.0 - 0.5))
+        delay = max(1, int((state["next_tick"] - now_end) * 1000.0 - 0.9))
         root.after(delay, tick)
 
     try:
