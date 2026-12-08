@@ -1,0 +1,746 @@
+"""sakura_crossing.py — Cinematic 216x228 dot-matrix Kamakura crossing with synced audio."""
+
+import ctypes
+import math
+import os
+import sys
+import time
+import tkinter as tk
+import winsound
+import numpy as np
+from PIL import Image, ImageChops, ImageTk
+
+W, H = 216, 228
+FPS = 30
+LOOP = 23.24
+TWO_PI = 2.0 * math.pi
+OMEGA_LOOP = TWO_PI / LOOP
+
+YY, XX = np.mgrid[0:H, 0:W].astype(np.float32)
+
+
+def smoothstep(e0, e1, x):
+    t = np.clip((x - e0) / (e1 - e0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def gold_at(t):
+    p = t % LOOP
+    return float(smoothstep(8.6, 12.2, p) * (1.0 - smoothstep(19.6, 23.0, p)))
+
+
+def _fast_blur(arr):
+    small = arr[::2, ::2]
+    r, k = 3, 7
+    p = np.pad(small, ((0, 0), (r, r), (0, 0)), mode="edge")
+    cs = np.cumsum(p, axis=1, dtype=np.float32)
+    h = cs[:, k - 1 :].copy()
+    h[:, 1:] -= cs[:, :-k]
+    h *= 1.0 / k
+    p2 = np.pad(h, ((r, r), (0, 0), (0, 0)), mode="edge")
+    cs2 = np.cumsum(p2, axis=0, dtype=np.float32)
+    v = cs2[k - 1 :].copy()
+    v[1:, :] -= cs2[:-k]
+    v *= 1.0 / k
+    return np.repeat(np.repeat(v, 2, axis=0), 2, axis=1)[:H, :W]
+
+
+def _load_assets():
+    here = os.path.dirname(os.path.abspath(__file__))
+    data = np.load(os.path.join(here, "sakura_assets.npz"))
+
+    day = data["day_plate"].astype(np.float32)
+    sun = data["sunset_plate"].astype(np.float32)
+    lamp_a = data["lamp_a"].astype(np.float32)
+    lamp_b = data["lamp_b"].astype(np.float32)
+    fg_occ = data["fg_occ"].astype(np.float32) / 255.0
+    fg_rgb = data["fg_rgb"].astype(np.float32) if "fg_rgb" in data else day[int(data["meta"][0]) : int(data["meta"][1])].copy()
+    tr_rgb = data["train_rgb"].astype(np.float32)
+    tr_a = data["train_a"].astype(np.float32) / 255.0
+    tr_win = data["train_win"].astype(np.float32) / 255.0
+    sky_mask = data["sky_mask"].astype(np.float32) / 255.0
+    canopy_sway = data["canopy_sway"].astype(np.float32) / 255.0
+    water_mask = data["water_mask"].astype(np.float32) / 255.0
+    y0, y1, vx, x0_t0 = data["meta"]
+    iy0, iy1 = int(round(float(y0))), int(round(float(y1)))
+
+    road_region = (YY >= 184) & (XX >= 14) & (XX <= 200)
+    shadow_mask = (road_region & (day.mean(axis=-1) < 120.0)).astype(np.float32)
+
+    sun_x, sun_y = 109.0, 108.0
+    dx_s, dy_s = XX - sun_x, YY - sun_y
+    sun_ang = np.arctan2(dy_s, dx_s).astype(np.float32)
+    sun_dist = np.hypot(dx_s, dy_s).astype(np.float32)
+    hor_glow = np.exp(-(((XX - 108.0) / 96.0) ** 2 + ((YY - 114.0) / 52.0) ** 2))[..., None].astype(np.float32)
+    lamp_halo = np.exp(-(((XX - 184.5) / 11.0) ** 2 + ((YY - 71.5) / 9.5) ** 2))[..., None].astype(np.float32)
+
+    flare = np.zeros((H, W), dtype=np.float32)
+    for fx_c, fy_c, fr, fw in ((94.0, 126.0, 6.5, 0.55), (76.0, 148.0, 9.5, 0.42), (62.0, 166.0, 4.5, 0.50)):
+        d_f = np.hypot(XX - fx_c, YY - fy_c)
+        flare += np.exp(-((d_f / fr) ** 2)) * fw
+    flare_rgb = flare[..., None] * np.array([28.0, 18.0, 10.0], dtype=np.float32)
+
+    vx_n = (XX - W * 0.5) / (W * 0.60)
+    vy_n = (YY - H * 0.48) / (H * 0.65)
+    vignette = np.clip(1.0 - 0.04 * (vx_n * vx_n + vy_n * vy_n), 0.94, 1.0)[..., None].astype(np.float32)
+
+    rng = np.random.default_rng(2026)
+    # Periodic sparkle frequencies (integer cycles per LOOP for zero-seam wrap)
+    sp_x = np.concatenate([rng.uniform(18, 206, 14), rng.uniform(78, 146, 16)]).astype(np.float32)
+    sp_y = np.concatenate([rng.uniform(127, 148, 14), rng.uniform(126, 148, 16)]).astype(np.float32)
+    sp_ix = np.clip(np.round(sp_x).astype(np.int32), 2, W - 3)
+    sp_iy = np.clip(np.round(sp_y).astype(np.int32), 126, 150)
+    sp_valid = water_mask[sp_iy - 125, sp_ix] > 0.6
+    sp_ix, sp_iy = sp_ix[sp_valid], sp_iy[sp_valid]
+    sp_freq = (rng.integers(8, 18, len(sp_ix)) * OMEGA_LOOP).astype(np.float32)
+    sp_phase = rng.uniform(0.0, TWO_PI, len(sp_ix)).astype(np.float32)
+    sp_sun = np.array([0.0] * min(14, len(sp_ix)) + [1.0] * max(0, len(sp_ix) - 14), dtype=np.float32)[: len(sp_ix)]
+
+    # Periodic petal velocities: integer wrap cycles across (W+10, H+10) every LOOP seconds
+    n_pet = 58
+    pet_nx = rng.choice(np.array([1.0, 2.0], np.float32), size=n_pet)
+    pet_ny = rng.choice(np.array([1.0, 2.0], np.float32), size=n_pet)
+    petals = np.column_stack([
+        rng.uniform(0, W, n_pet),
+        rng.uniform(0, H, n_pet),
+        pet_nx * ((W + 10.0) / LOOP),
+        pet_ny * ((H + 10.0) / LOOP),
+        rng.uniform(0.0, TWO_PI, n_pet),
+        rng.uniform(0.80, 1.35, n_pet),
+        rng.integers(14, 24, n_pet) * OMEGA_LOOP,
+    ]).astype(np.float32)
+
+    bokeh_nx = np.array([2.0, 3.0, 2.0, 3.0], dtype=np.float32)
+    bokeh_ny = np.array([2.0, 2.0, 3.0, 2.0], dtype=np.float32)
+    bokeh_petals = np.column_stack([
+        rng.uniform(0, W, 4),
+        rng.uniform(0, H, 4),
+        bokeh_nx * ((W + 30.0) / LOOP),
+        bokeh_ny * ((H + 30.0) / LOOP),
+        rng.uniform(0.0, TWO_PI, 4),
+        rng.uniform(2.1, 2.8, 4),
+    ]).astype(np.float32)
+
+    rg_x = rng.integers(28, 184, 20)
+    rg_y = rng.integers(178, 224, 20)
+    rg_freq = (rng.integers(6, 13, 20) * OMEGA_LOOP).astype(np.float32)
+    rg_phase = rng.uniform(0.0, TWO_PI, 20).astype(np.float32)
+
+    audio_path = os.path.join(here, "sakura_audio.wav")
+
+    return {
+        "day": day,
+        "sun": sun,
+        "sun_minus_day": sun - day,
+        "lamp_a": lamp_a,
+        "lamp_b": lamp_b,
+        "fg_occ": fg_occ,
+        "fg_rgb": fg_rgb,
+        "tr_rgb": tr_rgb,
+        "tr_a": tr_a,
+        "tr_win": tr_win,
+        "tr_rgb_rev": tr_rgb[:, ::-1].copy(),
+        "tr_a_rev": tr_a[:, ::-1].copy(),
+        "tr_win_rev": tr_win[:, ::-1].copy(),
+        "y0": iy0,
+        "y1": iy1,
+        "vx": float(vx),
+        "x0_t0": float(x0_t0),
+        "sky_mask": sky_mask,
+        "canopy_sway": canopy_sway[:104, :128].copy(),
+        "water_mask": water_mask,
+        "shadow_mask": shadow_mask[184:, :].copy(),
+        "sun_ang": sun_ang,
+        "sun_dist": sun_dist,
+        "hor_glow": hor_glow,
+        "lamp_halo": lamp_halo,
+        "flare_rgb": flare_rgb,
+        "vignette": vignette,
+        "sp_ix": sp_ix,
+        "sp_iy": sp_iy,
+        "sp_freq": sp_freq,
+        "sp_phase": sp_phase,
+        "sp_sun": sp_sun,
+        "petals": petals,
+        "bokeh_petals": bokeh_petals,
+        "rg_x": rg_x,
+        "rg_y": rg_y,
+        "rg_freq": rg_freq,
+        "rg_phase": rg_phase,
+        "audio_path": audio_path if os.path.exists(audio_path) else None,
+    }
+
+
+ASSETS = _load_assets()
+
+
+class AudioPlayer:
+    """Gapless Windows MCI audio player with hardware-clock position sync & winsound fallback."""
+
+    def __init__(self, wav_path, muted=False):
+        self.wav_path = wav_path
+        self.muted = muted or (wav_path is None)
+        self.paused = False
+        self.mode = None
+        self.length_ms = int(round(LOOP * 1000.0))
+        self._buf = ctypes.create_unicode_buffer(128)
+        try:
+            self._winmm = ctypes.windll.winmm
+        except Exception:
+            self._winmm = None
+        if not self.muted:
+            self.start(0.0)
+
+    def _mci(self, cmd):
+        if self._winmm is None:
+            return -1, ""
+        err = self._winmm.mciSendStringW(cmd, self._buf, 128, 0)
+        return err, self._buf.value
+
+    def start(self, pos_sec=0.0):
+        if self.wav_path is None:
+            return
+        self.stop()
+        pos_ms = int(round((pos_sec % LOOP) * 1000.0))
+        if self._winmm is not None:
+            err, _ = self._mci(f'open "{self.wav_path}" type mpegvideo alias sakura_bgm')
+            if err == 0:
+                err_l, val = self._mci("status sakura_bgm length")
+                if err_l == 0 and val.isdigit() and int(val) > 0:
+                    self.length_ms = int(val)
+                self._mci("setaudio sakura_bgm volume to 900")
+                err_p, _ = self._mci(f"play sakura_bgm from {pos_ms % self.length_ms} repeat")
+                if err_p == 0:
+                    self.mode = "mci"
+                    self.muted = False
+                    self.paused = False
+                    return
+                self._mci("close sakura_bgm")
+        try:
+            winsound.PlaySound(self.wav_path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP)
+            self.mode = "winsound"
+            self.muted = False
+            self.paused = False
+        except Exception:
+            self.mode = None
+            self.muted = True
+
+    def position_sec(self):
+        if self.mode == "mci" and not self.muted and not self.paused:
+            err, val = self._mci("status sakura_bgm position")
+            if err == 0 and val.isdigit():
+                return (int(val) % self.length_ms) / 1000.0
+        return None
+
+    def set_paused(self, pause, t_now):
+        self.paused = pause
+        if self.muted or self.mode is None:
+            return
+        if self.mode == "mci":
+            self._mci("pause sakura_bgm" if pause else "resume sakura_bgm")
+        elif self.mode == "winsound":
+            if pause:
+                winsound.PlaySound(None, winsound.SND_PURGE)
+            else:
+                winsound.PlaySound(self.wav_path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP)
+
+    def toggle_mute(self, t_now):
+        if self.wav_path is None:
+            return False
+        if self.muted:
+            self.muted = False
+            if not self.paused:
+                self.start(t_now)
+        else:
+            self.muted = True
+            self.stop()
+        return not self.muted
+
+    def stop(self):
+        if self.mode == "mci":
+            self._mci("stop sakura_bgm")
+            self._mci("close sakura_bgm")
+        elif self.mode == "winsound":
+            try:
+                winsound.PlaySound(None, winsound.SND_PURGE)
+            except Exception:
+                pass
+        self.mode = None
+
+
+def _draw_sky_bird(img, bx, by, wing_y, col):
+    sky_m = ASSETS["sky_mask"]
+    for s in (-2.0, -1.0, 0.0, 1.0, 2.0):
+        px = int(round(bx + s))
+        py = int(round(by - abs(s) * wing_y * 0.48))
+        if 2 <= px < W - 2 and 4 <= py < 120:
+            a = float(sky_m[py, px]) * (0.72 if abs(s) < 1.5 else 0.45)
+            if a > 0.05:
+                img[py, px] = img[py, px] * (1.0 - a) + col * a
+
+
+def sky_and_sunset(img, t, gold):
+    """Day-to-sunset plate blend, coral twilight bloom, periodic seagulls & lit streetlamp."""
+    np.copyto(img, ASSETS["day"])
+    if gold > 0.001:
+        img += ASSETS["sun_minus_day"] * gold
+        if gold < 0.999:
+            mid = 4.0 * gold * (1.0 - gold)
+            img += ASSETS["hor_glow"] * (np.array([28.0, 12.0, -8.0], np.float32) * mid)
+
+    # Seagulls glide across open sky with exact integer cycles per LOOP (zero loop jump!)
+    span = W + 32.0
+    b_col = np.array([58.0, 96.0, 134.0], np.float32) * (1.0 - gold) + np.array([72.0, 56.0, 74.0], np.float32) * gold
+    for bx0, by0, dir_s, ph in ((132.0, 62.0, 1.0, 0.0), (141.0, 66.0, 1.0, 1.7), (86.0, 74.0, -1.0, 3.1)):
+        bx = (bx0 + t * dir_s * (span / LOOP)) % span - 16.0
+        by = by0 + math.sin(t * (5.0 * OMEGA_LOOP) + ph) * 1.8
+        _draw_sky_bird(img, bx, by, math.sin(t * (24.0 * OMEGA_LOOP) + ph), b_col)
+
+    if gold > 0.02:
+        pulse = 0.88 + 0.12 * math.sin(t * (6.0 * OMEGA_LOOP))
+        img += ASSETS["lamp_halo"] * (np.array([26.0, 19.0, 8.0], np.float32) * (gold * pulse))
+
+    return img
+
+
+def ocean_and_surf(img, t, gold):
+    """Loop-periodic Shonan waves, shoreline surf pulse, sun-path & diamond water sparkles."""
+    wm = ASSETS["water_mask"]
+    ox = XX[125:152]
+    oy = YY[125:152]
+    depth = (oy - 125.0) / 27.0
+
+    wave = np.sin(oy * 2.35 - t * (17.0 * OMEGA_LOOP) + np.sin(ox * 0.24 + t * (4.0 * OMEGA_LOOP)) * 1.55)
+    surf = np.exp(-((((depth * 1.85 - t * (5.0 / LOOP)) % 1.0) - 0.24) / 0.055) ** 2) * (0.35 + 0.65 * depth)
+    w_col = np.array([5.5, 8.5, 11.0], np.float32) * (1.0 - 0.45 * gold) + np.array([12.0, 7.0, 2.0], np.float32) * gold
+    surf_col = np.array([22.0, 26.0, 28.0], np.float32) * (1.0 - 0.5 * gold) + np.array([30.0, 21.0, 10.0], np.float32) * (0.5 * gold)
+
+    sun_delta = 0.0
+    if gold > 0.08:
+        path = np.exp(-((ox - 111.0) / (9.0 + 13.0 * depth)) ** 2)
+        glint = np.clip(wave * 0.5 + 0.5, 0.0, 1.0) ** 1.6
+        sun_delta = (path * glint * gold)[..., None] * np.array([26.0, 18.0, 6.0], np.float32)
+
+    img[125:152] += (wave[..., None] * w_col + surf[..., None] * surf_col + sun_delta) * wm[..., None]
+
+    # Vectorized 4-point `+` water star-glints (periodic on LOOP)
+    sp_ix, sp_iy = ASSETS["sp_ix"], ASSETS["sp_iy"]
+    tw = np.sin(t * ASSETS["sp_freq"] + ASSETS["sp_phase"])
+    amp = np.clip((tw - 0.25) / 0.75, 0.0, 1.0) * (1.0 - ASSETS["sp_sun"] * (1.0 - gold))
+    act = amp > 0.04
+    if np.any(act):
+        c_glint = np.array([235.0, 252.0, 255.0], np.float32) * (1.0 - gold) + np.array([255.0, 248.0, 224.0], np.float32) * gold
+        ix, iy, a_c = sp_ix[act], sp_iy[act], np.minimum(0.95, amp[act] * 0.95)[:, None]
+        img[iy, ix] = img[iy, ix] * (1.0 - a_c) + c_glint * a_c
+        a_arm = a_c * 0.46
+        for dy_a, dx_a in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            ny, nx = iy + dy_a, ix + dx_a
+            ok = wm[ny - 125, nx] > 0.4
+            if np.any(ok):
+                img[ny[ok], nx[ok]] = img[ny[ok], nx[ok]] * (1.0 - a_arm[ok]) + c_glint * a_arm[ok]
+
+    return img
+
+
+def pass_train(img, t, gold):
+    """Daytime L->R and twilight amber-lit R->L Enoden tram behind poles + 3-lamp signals."""
+    p = t % LOOP
+    y0, y1 = ASSETS["y0"], ASSETS["y1"]
+
+    mode = 0
+    if 1.85 <= p <= 8.35:
+        mode = 1
+        tx = ASSETS["x0_t0"] + ASSETS["vx"] * p
+        tr_rgb, tr_a, tr_win = ASSETS["tr_rgb"], ASSETS["tr_a"], ASSETS["tr_win"]
+    elif 15.0 <= p <= 20.4:
+        mode = -1
+        u = (p - 15.0) / 5.4
+        tw = ASSETS["tr_a"].shape[1]
+        tx = (W + 4.0) - u * (W + tw + 12.0)
+        tr_rgb, tr_a, tr_win = ASSETS["tr_rgb_rev"], ASSETS["tr_a_rev"], ASSETS["tr_win_rev"]
+
+    if mode != 0:
+        th, tw = tr_a.shape
+        if -tw < tx < W:
+            ix0 = int(math.floor(tx))
+            fx = tx - ix0
+            dx0 = max(0, ix0)
+            dx1 = min(W, ix0 + tw)
+            if dx0 < dx1:
+                sx0 = dx0 - ix0
+                span = dx1 - dx0
+                if sx0 >= 1:
+                    s_rgb = tr_rgb[:, sx0 : sx0 + span] * (1.0 - fx) + tr_rgb[:, sx0 - 1 : sx0 - 1 + span] * fx
+                    s_a = tr_a[:, sx0 : sx0 + span] * (1.0 - fx) + tr_a[:, sx0 - 1 : sx0 - 1 + span] * fx
+                    s_win = tr_win[:, sx0 : sx0 + span] * (1.0 - fx) + tr_win[:, sx0 - 1 : sx0 - 1 + span] * fx
+                else:
+                    s_rgb = tr_rgb[:, :span] * (1.0 - fx)
+                    s_a = tr_a[:, :span] * (1.0 - fx)
+                    s_win = tr_win[:, :span] * (1.0 - fx)
+                    if span > 1:
+                        s_rgb[:, 1:] += tr_rgb[:, : span - 1] * fx
+                        s_a[:, 1:] += tr_a[:, : span - 1] * fx
+                        s_win[:, 1:] += tr_win[:, : span - 1] * fx
+
+                if gold > 0.03 or mode == -1:
+                    tint = np.array([1.0 + 0.08 * gold, 1.0 - 0.05 * gold, 1.0 - 0.16 * gold], np.float32)
+                    glow_w = max(gold, 0.65 if mode == -1 else 0.0)
+                    amber = np.array([255.0, 206.0, 118.0], np.float32)
+                    s_rgb = s_rgb * tint * (1.0 - s_win[..., None] * glow_w * 0.36) + amber * (s_win[..., None] * glow_w * 0.36)
+                    s_rgb = s_rgb + s_win[..., None] * glow_w * np.array([28.0, 18.0, -6.0], np.float32)
+                    s_a = np.clip(s_a + s_win * glow_w * 0.16, 0.0, 1.0)
+
+                img[155:159, dx0:dx1] *= (1.0 - 0.35 * (1.0 - ASSETS["fg_occ"][155 - y0 : 159 - y0, dx0:dx1]))[..., None]
+
+                band = img[y0:y1, dx0:dx1]
+                band_tr = band * (1.0 - s_a[..., None]) + s_rgb * s_a[..., None]
+                occ = ASSETS["fg_occ"][:, dx0:dx1, None]
+                fg_tint = np.array([1.0 + 0.05 * gold, 1.0 - 0.08 * gold, 1.0 - 0.16 * gold], np.float32)
+                fg_pure = ASSETS["fg_rgb"][:, dx0:dx1] * fg_tint
+                solid_w = np.clip((occ - 0.85) / 0.15, 0.0, 1.0)
+                mix_fg = np.clip(s_a[..., None] * 1.5, 0.0, 1.0)
+                fg_layer = band * (1.0 - mix_fg) + (fg_pure * (1.0 - solid_w) + band * solid_w) * mix_fg
+                img[y0:y1, dx0:dx1] = band_tr * (1.0 - occ) + fg_layer * occ
+
+                if mode == -1 and gold > 0.25:
+                    hx = tx + 2.0
+                    ahead = hx - XX[144:y1]
+                    cone = np.clip(ahead / 44.0, 0.0, 1.0) * np.exp(-np.maximum(0.0, ahead) / 30.0) * np.exp(-((YY[144:y1] - 151.0) / 4.8) ** 2)
+                    cone *= 1.0 - ASSETS["fg_occ"][144 - y0 : y1 - y0]
+                    img[144:y1] += cone[..., None] * np.array([145.0, 114.0, 52.0], np.float32) * gold
+                    # Crisp cab nose headlight glint when visible inside screen
+                    if 2.0 <= hx + 1.5 < W - 2.0:
+                        ix_h = int(round(hx + 1.5))
+                        if ASSETS["fg_occ"][149 - y0, ix_h] < 0.4:
+                            d2_h = (XX[145:154, max(0, ix_h - 3) : min(W, ix_h + 4)] - (hx + 1.5)) ** 2 + (YY[145:154, max(0, ix_h - 3) : min(W, ix_h + 4)] - 149.0) ** 2
+                            img[145:154, max(0, ix_h - 3) : min(W, ix_h + 4)] += np.exp(-d2_h / 2.2)[..., None] * np.array([150.0, 130.0, 75.0], np.float32) * gold
+
+                if int(t * 15.0) % 23 == 0:
+                    spx = tx + (116.0 if mode == 1 else 184.0)
+                    if 5.0 <= spx < W - 6.0 and ASSETS["fg_occ"][14, int(round(spx))] < 0.3:
+                        d2 = (XX[80:93, int(spx) - 5 : int(spx) + 6] - spx) ** 2 + (YY[80:93, int(spx) - 5 : int(spx) + 6] - 85.0) ** 2
+                        img[80:93, int(spx) - 5 : int(spx) + 6] += np.exp(-d2 / 4.2)[..., None] * np.array([190.0, 232.0, 255.0], np.float32)
+
+    # 2. Smoothly blended alternating 3-lamp red signals synced to crossing bell cycles
+    chime_env = max(
+        1.0 - float(smoothstep(7.9, 8.6, p)),
+        float(smoothstep(14.4, 15.0, p) * (1.0 - smoothstep(20.3, 21.0, p))),
+    )
+    # 27.0 half-cycles? 27 full cycles at sin(t * 27 * OMEGA_LOOP) = 1.16 Hz (~2.32 beats/sec)
+    flash_active = 0.5 + 0.5 * math.tanh(3.8 * math.sin(t * (27.0 * OMEGA_LOOP)))
+    flash_idle = 0.5 + 0.2 * math.sin(t * (13.0 * OMEGA_LOOP))
+    phase_w = flash_idle + (flash_active - flash_idle) * chime_env
+
+    img += (ASSETS["lamp_a"] * phase_w + ASSETS["lamp_b"] * (1.0 - phase_w)) * (1.02 + 0.14 * gold)
+
+    lamps = (
+        (64.59, 90.05, phase_w),
+        (63.89, 100.68, 1.0 - phase_w),
+        (166.75, 99.00, phase_w),
+        (167.52, 89.00, 1.0 - phase_w),
+    )
+    for cx_l, cy_l, act_w in lamps:
+        by0, by1 = int(cy_l) - 6, int(cy_l) + 7
+        bx0, bx1 = int(cx_l) - 6, int(cx_l) + 7
+        d2 = (XX[by0:by1, bx0:bx1] - cx_l) ** 2 + (YY[by0:by1, bx0:bx1] - cy_l) ** 2
+        patch = img[by0:by1, bx0:bx1]
+        if act_w > 0.05:
+            halo = np.exp(-d2 / 12.0)[..., None] * (0.18 + 0.10 * gold) * act_w
+            core = np.exp(-d2 / 1.8)[..., None] * 0.85 * act_w
+            patch[:] = patch * (1.0 - core) + np.array([255.0, 198.0, 146.0], np.float32) * core + halo * np.array([255.0, 74.0, 42.0], np.float32)
+        if act_w < 0.95:
+            off_m = np.exp(-d2 / 2.2)[..., None] * 0.45 * (1.0 - act_w)
+            patch[:] = patch * (1.0 - off_m) + np.array([86.0, 34.0, 36.0], np.float32) * off_m
+
+    return img
+
+
+def sakura_and_glow(img, t, gold):
+    """Periodic sakura breeze sway, god-rays, seamless drifting petals, bokeh & optical bloom."""
+    p = t % LOOP
+
+    sw_m = ASSETS["canopy_sway"]
+    dx_b = (0.58 * np.sin(t * (5.0 * OMEGA_LOOP) + YY[:104, :128] * 0.05) + 0.22 * np.sin(t * (10.0 * OMEGA_LOOP) + XX[:104, :128] * 0.08)) * sw_m
+    dy_b = 0.26 * np.cos(t * (4.0 * OMEGA_LOOP) + XX[:104, :128] * 0.06) * sw_m
+    sx = np.clip(XX[:104, :128] - dx_b, 0.0, 127.0)
+    sy = np.clip(YY[:104, :128] - dy_b, 0.0, 103.0)
+    ix0, iy0 = np.floor(sx).astype(np.int32), np.floor(sy).astype(np.int32)
+    ix1, iy1 = np.minimum(ix0 + 1, 127), np.minimum(iy0 + 1, 103)
+    fx, fy = (sx - ix0)[..., None], (sy - iy0)[..., None]
+    sub = img[:104, :128]
+    warped = (
+        (sub[iy0, ix0] * (1.0 - fx) + sub[iy0, ix1] * fx) * (1.0 - fy)
+        + (sub[iy1, ix0] * (1.0 - fx) + sub[iy1, ix1] * fx) * fy
+    )
+    img[:104, :128] = sub * (1.0 - sw_m[..., None]) + warped * sw_m[..., None]
+
+    breeze = np.sin(XX[184:] * 0.16 + YY[184:] * 0.11 - t * (8.0 * OMEGA_LOOP)) * np.cos(XX[184:] * 0.09 - YY[184:] * 0.14 + t * (5.0 * OMEGA_LOOP))
+    img[184:] += (breeze * ASSETS["shadow_mask"])[..., None] * np.array([5.5, 5.5, 6.5], np.float32)
+
+    if gold > 0.06:
+        shafts = 0.5 + 0.30 * np.sin(ASSETS["sun_ang"] * 10.0 + t * OMEGA_LOOP) + 0.20 * np.sin(ASSETS["sun_ang"] * 18.0 - t * OMEGA_LOOP + 1.1)
+        atten = np.exp(-ASSETS["sun_dist"] / 115.0) * np.clip((YY - 84.0) / 38.0, 0.0, 1.0)
+        beams = (np.clip(shafts - 0.44, 0.0, 0.56) * atten * gold)[..., None]
+        img += beams * np.array([34.0, 22.0, 8.0], np.float32)
+        if gold > 0.55:
+            img += ASSETS["flare_rgb"] * ((gold - 0.55) / 0.45)
+
+    # Vectorized fallen sakura glints on road (periodic on LOOP)
+    rg_amp = np.clip((np.sin(t * ASSETS["rg_freq"] + ASSETS["rg_phase"]) - 0.42) / 0.58, 0.0, 1.0) * 0.42
+    rg_act = rg_amp > 0.04
+    if np.any(rg_act):
+        c_m = np.array([248.0, 200.0, 218.0], np.float32) * (1.0 - 0.4 * gold) + np.array([250.0, 198.0, 174.0], np.float32) * (0.4 * gold)
+        rx, ry, ra = ASSETS["rg_x"][rg_act], ASSETS["rg_y"][rg_act], rg_amp[rg_act, None]
+        img[ry, rx] = img[ry, rx] * (1.0 - ra) + c_m * ra
+
+    wake = 0.0
+    if 2.2 <= p <= 8.2:
+        wake = math.sin(((p - 2.2) / 6.0) * math.pi) * 26.0
+    elif 15.2 <= p <= 20.2:
+        wake = -math.sin(((p - 15.2) / 5.0) * math.pi) * 24.0
+
+    # Periodic drifting petals (exact wrap at t = LOOP)
+    pet = ASSETS["petals"]
+    px = (pet[:, 0] + t * pet[:, 2] + wake * np.exp(-((pet[:, 1] - 132.0) / 60.0) ** 2) + np.sin(t * (8.0 * OMEGA_LOOP) + pet[:, 4]) * 6.0) % (W + 10.0) - 5.0
+    py = (pet[:, 1] + t * pet[:, 3] + np.cos(t * (6.0 * OMEGA_LOOP) + pet[:, 4]) * 2.6) % (H + 10.0) - 5.0
+    flutter = (0.76 + 0.24 * np.sin(t * pet[:, 6] + pet[:, 4]))[:, None]
+    p_cols = (np.array([252.0, 214.0, 228.0], np.float32) * (1.0 - 0.5 * gold) + np.array([254.0, 204.0, 188.0], np.float32) * (0.5 * gold)) * flutter
+
+    ix0_p, iy0_p = np.floor(px).astype(np.int32), np.floor(py).astype(np.int32)
+    fx_p, fy_p = px - ix0_p, py - iy0_p
+    for dy_o, wy in ((0, 1.0 - fy_p), (1, fy_p)):
+        for dx_o, wx in ((0, 1.0 - fx_p), (1, fx_p)):
+            xx, yy = ix0_p + dx_o, iy0_p + dy_o
+            v = (xx >= 0) & (xx < W) & (yy >= 0) & (yy < H)
+            w = np.clip(wx[v] * wy[v] * pet[v, 5] * 1.18, 0.0, 0.85)[:, None]
+            img[yy[v], xx[v]] = img[yy[v], xx[v]] * (1.0 - w) + p_cols[v] * w
+
+    bp = ASSETS["bokeh_petals"]
+    bpx = (bp[:, 0] + t * bp[:, 2] + np.sin(t * (6.0 * OMEGA_LOOP) + bp[:, 4]) * 8.0) % (W + 30.0) - 15.0
+    bpy = (bp[:, 1] + t * bp[:, 3]) % (H + 30.0) - 15.0
+    b_col = np.array([255.0, 218.0, 232.0], np.float32) * (1.0 - 0.5 * gold) + np.array([255.0, 198.0, 184.0], np.float32) * (0.5 * gold)
+    for i in range(len(bp)):
+        cx_b, cy_b = float(bpx[i]), float(bpy[i])
+        if 3.0 <= cx_b < W - 3.0 and 3.0 <= cy_b < H - 3.0:
+            r_b = float(bp[i, 5]) * (0.6 + 0.4 * abs(math.cos(t * (11.0 * OMEGA_LOOP) + float(bp[i, 4]))))
+            x0, x1 = max(0, int(cx_b) - 4), min(W, int(cx_b) + 5)
+            y0, y1 = max(0, int(cy_b) - 4), min(H, int(cy_b) + 5)
+            d = np.hypot(XX[y0:y1, x0:x1] - cx_b, YY[y0:y1, x0:x1] - cy_b)
+            a = np.clip((r_b + 0.9 - d) / 1.8, 0.0, 1.0)[..., None] * 0.36
+            img[y0:y1, x0:x1] = img[y0:y1, x0:x1] * (1.0 - a) + b_col * a
+
+    bright = np.maximum(0.0, img - 210.0)
+    img += _fast_blur(bright) * (0.28 + 0.22 * gold)
+    img *= ASSETS["vignette"]
+
+    return np.clip(img, 0.0, 255.0)
+
+
+def sakura_crossing(img, t, gold):
+    """sea, train, sakura & dusk"""
+    img = sky_and_sunset(img, t, gold)
+    img = ocean_and_surf(img, t, gold)
+    img = pass_train(img, t, gold)
+    return sakura_and_glow(img, t, gold)
+
+
+def _dot_kernel(cell):
+    if cell >= 5:
+        k = np.array(
+            [
+                [-0.08, +0.20, +0.32, +0.20, -0.34],
+                [+0.20, +0.46, +0.58, +0.46, -0.24],
+                [+0.32, +0.58, +0.68, +0.58, -0.20],
+                [+0.20, +0.46, +0.58, +0.46, -0.24],
+                [-0.34, -0.24, -0.20, -0.24, -0.50],
+            ],
+            dtype=np.float32,
+        )
+    elif cell == 4:
+        k = np.array(
+            [
+                [+0.12, +0.40, +0.12, -0.34],
+                [+0.40, +0.66, +0.40, -0.26],
+                [+0.12, +0.40, +0.12, -0.34],
+                [-0.34, -0.26, -0.34, -0.52],
+            ],
+            dtype=np.float32,
+        )
+    else:
+        k = np.array(
+            [
+                [+0.22, +0.46, -0.30],
+                [+0.46, +0.18, -0.30],
+                [-0.30, -0.30, -0.46],
+            ],
+            dtype=np.float32,
+        )
+    return k - k.mean()
+
+
+_DOT_TILES = {}
+
+
+def _get_dot_tiles(cell):
+    tiles = _DOT_TILES.get(cell)
+    if tiles is None:
+        k_f = _dot_kernel(cell)
+        k_pos = np.clip(np.round(np.maximum(0.0, k_f) * 255.0), 0, 255).astype(np.uint8)
+        k_neg = np.clip(np.round(np.maximum(0.0, -k_f) * 255.0), 0, 255).astype(np.uint8)
+        pos_tile = Image.fromarray(np.tile(k_pos, (H, W)), "L")
+        neg_tile = Image.fromarray(np.tile(k_neg, (H, W)), "L")
+        tiles = (pos_tile, neg_tile, (W * cell, H * cell))
+        _DOT_TILES[cell] = tiles
+    return tiles
+
+
+def to_dot_image(frame_rgb, cell, tiles=None):
+    """Fast Pillow C-accelerated luminance-preserving dot-matrix image."""
+    if tiles is None:
+        tiles = _get_dot_tiles(cell)
+    pos_tile, neg_tile, size = tiles
+    u8 = frame_rgb.astype(np.uint8)
+    base = Image.fromarray(u8, "RGB").resize(size, Image.Resampling.NEAREST)
+    lum_u8 = ((u8[:, :, 0].astype(np.uint16) + u8[:, :, 1] + u8[:, :, 2]) // 3).astype(np.uint8)
+    lum = Image.fromarray(lum_u8, "L").resize(size, Image.Resampling.NEAREST)
+    p = ImageChops.multiply(lum, pos_tile)
+    n = ImageChops.multiply(lum, neg_tile)
+    return ImageChops.subtract(
+        ImageChops.add(base, Image.merge("RGB", (p, p, p))),
+        Image.merge("RGB", (n, n, n)),
+    )
+
+
+def to_dot_matrix(frame_rgb, cell):
+    return np.asarray(to_dot_image(frame_rgb, cell))
+
+
+def render_frame(t, buf=None):
+    if buf is None:
+        buf = np.empty((H, W, 3), dtype=np.float32)
+    return sakura_crossing(buf, t, gold_at(t))
+
+
+def self_check():
+    _ = to_dot_image(render_frame(0.1), 4)
+    times = (0.4, 4.3, 11.4, 14.2, 17.6)
+    buf = np.empty((H, W, 3), dtype=np.float32)
+    t0 = time.perf_counter()
+    frames = [render_frame(ts, buf).copy() for ts in times]
+    _ = [to_dot_image(f, 4) for f in frames]
+    elapsed = (time.perf_counter() - t0) / len(times)
+
+    for f in frames:
+        assert f.shape == (H, W, 3), f"bad shape {f.shape}"
+        assert not np.isnan(f).any(), "NaN in frame"
+        assert 0.0 <= f.min() and f.max() <= 255.0, "pixel out of bounds"
+
+    f_day, f_trn, _, f_sun, f_dusk_trn = frames
+    assert np.mean(np.abs(f_trn[115:150, 82:146] - f_day[115:150, 82:146])) > 40.0, "day train not visible"
+    assert np.mean(f_sun[40:100, 90:150, 0] - f_sun[40:100, 90:150, 2]) > 25.0, "sunset not active"
+    assert np.mean(np.abs(f_dusk_trn[115:150, 82:146] - f_sun[115:150, 82:146])) > 30.0, "dusk train not visible"
+    assert np.mean(np.abs(render_frame(LOOP - 0.01) - render_frame(0.0))) < 1.2, "loop wrap discontinuity"
+    assert ASSETS["audio_path"] is not None, "sakura_audio.wav missing"
+    dots = to_dot_matrix(f_trn, 4)
+    assert dots.shape == (H * 4, W * 4, 3) and dots.dtype == np.uint8
+    print(f"self_check ok: {1.0 / max(elapsed, 1e-6):.1f} full-pipeline fps ({elapsed * 1000:.1f} ms/frame @ cell=4)")
+
+
+def main():
+    if "--check" in sys.argv:
+        self_check()
+        return
+
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+    muted = "--mute" in sys.argv
+    print(f"drawing {W}x{H} dots at {FPS} fps", flush=True)
+    root = tk.Tk()
+    root.title("sakura_crossing.py")
+    root.configure(bg="#090b0f")
+    root.resizable(False, False)
+
+    scr_h = root.winfo_screenheight()
+    cell = 5 if scr_h >= 1260 else (4 if scr_h >= 980 else 3)
+    tiles = _get_dot_tiles(cell)
+
+    photo = ImageTk.PhotoImage(Image.new("RGB", (W * cell, H * cell)))
+    canvas = tk.Label(root, image=photo, bd=0, bg="#090b0f", highlightthickness=0)
+    canvas.image = photo
+    canvas.pack()
+
+    audio = AudioPlayer(ASSETS["audio_path"], muted=muted)
+    state = {"t": 0.0, "last_wall": time.perf_counter(), "fps_cnt": 0, "fps_t0": time.perf_counter(), "fps_now": FPS}
+
+    def status_text():
+        a_str = "   [M] ♪" if not audio.muted else "   [M] muted"
+        p_str = "   paused" if audio.paused else ""
+        return f"{W}x{H} dots   {state['fps_now']} fps{a_str}{p_str}"
+
+    status = tk.Label(
+        root,
+        text=status_text(),
+        anchor="w",
+        padx=10,
+        pady=3,
+        bg="#0b0d12",
+        fg="#8f96a6",
+        font=("Consolas", 9),
+    )
+    status.pack(fill="x")
+
+    def close_app(_e=None):
+        audio.stop()
+        root.destroy()
+
+    def on_mute(_e=None):
+        audio.toggle_mute(state["t"])
+        status.configure(text=status_text())
+
+    def on_pause(_e=None):
+        audio.set_paused(not audio.paused, state["t"])
+        state["last_wall"] = time.perf_counter()
+        status.configure(text=status_text())
+
+    root.protocol("WM_DELETE_WINDOW", close_app)
+    root.bind("<Escape>", close_app)
+    root.bind("q", close_app)
+    root.bind("m", on_mute)
+    root.bind("<space>", on_pause)
+
+    frame_buf = np.empty((H, W, 3), dtype=np.float32)
+
+    def tick():
+        t_frame = time.perf_counter()
+        if not audio.paused:
+            pos_aud = audio.position_sec()
+            if pos_aud is not None:
+                state["t"] = pos_aud
+            else:
+                state["t"] = (state["t"] + (t_frame - state["last_wall"])) % LOOP
+        state["last_wall"] = t_frame
+
+        photo.paste(to_dot_image(render_frame(state["t"], frame_buf), cell, tiles))
+
+        state["fps_cnt"] += 1
+        if t_frame - state["fps_t0"] >= 0.5:
+            state["fps_now"] = min(FPS, round(state["fps_cnt"] / (t_frame - state["fps_t0"])))
+            status.configure(text=status_text())
+            state["fps_t0"], state["fps_cnt"] = t_frame, 0
+
+        spent_ms = (time.perf_counter() - t_frame) * 1000.0
+        delay = max(1, int(round(1000.0 / FPS - spent_ms)))
+        root.after(delay, tick)
+
+    try:
+        tick()
+        root.mainloop()
+    finally:
+        audio.stop()
+
+
+if __name__ == "__main__":
+    main()
