@@ -399,6 +399,7 @@ class MediaClip:
     is_still: bool
     source_path: str
     audio_path: str | None = None
+    audio_env: np.ndarray | None = None  # 30Hz normalized 0..1 audio beat/RMS envelope
     src_size: tuple[int, int] = (0, 0)
     _temp_dir: str | None = None
 
@@ -419,6 +420,13 @@ class MediaClip:
             return self.frames[0]
         idx = int((t % max(self.duration, 1e-3)) * self.fps) % self.count
         return self.frames[idx]
+
+    def energy_at(self, t: float) -> float:
+        if self.audio_env is None or len(self.audio_env) == 0:
+            return 0.0
+        pos = (t % max(self.duration, 1e-3)) / max(self.duration, 1e-3)
+        idx = min(len(self.audio_env) - 1, max(0, int(pos * len(self.audio_env))))
+        return float(self.audio_env[idx])
 
     def close(self):
         if self._temp_dir and os.path.isdir(self._temp_dir):
@@ -465,6 +473,35 @@ def load_image(path: str, max_dim: int = 320, max_frames: int = 360) -> MediaCli
         avg_ms = float(np.mean(durations)) if durations else 67.0
         fps = min(60.0, max(1.0, 1000.0 / avg_ms))
         return MediaClip(arr, fps=fps, duration=len(frames) / fps, is_still=False, source_path=path, src_size=src_size)
+
+
+def _compute_audio_envelope(wav_path: str | None, env_fps: int = 30) -> np.ndarray | None:
+    """Compute smooth 0..1 audio loudness envelope for audio-reactive cinematic glow."""
+    if not wav_path or not os.path.exists(wav_path):
+        return None
+    try:
+        with wave.open(wav_path, "rb") as w:
+            ch, sw, sr, nf = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+            if sw != 2 or sr <= 0 or nf <= 0:
+                return None
+            raw = w.readframes(nf)
+        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+        if ch > 1:
+            samples = samples[: (samples.size // ch) * ch].reshape(-1, ch).mean(axis=1)
+        hop = max(1, sr // env_fps)
+        n_bins = max(1, samples.size // hop)
+        chunks = samples[: n_bins * hop].reshape(n_bins, hop)
+        rms = np.sqrt(np.mean(chunks * chunks, axis=1))
+        peak = float(np.percentile(rms, 96)) if rms.size > 4 else float(rms.max())
+        if peak < 1e-3:
+            return None
+        norm = np.clip(rms / peak, 0.0, 1.0)
+        # Light 3-tap temporal smoothing prevents harsh flickering on transients.
+        if norm.size >= 3:
+            norm = np.convolve(np.pad(norm, 1, mode="edge"), [0.25, 0.5, 0.25], mode="valid")
+        return norm.astype(np.float32)
+    except Exception:
+        return None
 
 
 def load_video(path: str, max_dim: int = 280, max_frames: int = 750, target_fps: float = 30.0) -> MediaClip:
@@ -534,6 +571,7 @@ def load_video(path: str, max_dim: int = 280, max_frames: int = 750, target_fps:
         pass
 
     audio_path = wav_path if meta.get("has_audio") and os.path.exists(wav_path) else None
+    audio_env = _compute_audio_envelope(audio_path)
     fps = float(meta["fps"]) if meta.get("fps", 0) > 0.5 else 30.0
     dur = float(meta["dur"]) if meta.get("dur", 0) > 0.05 else n / fps
     return MediaClip(
@@ -543,6 +581,7 @@ def load_video(path: str, max_dim: int = 280, max_frames: int = 750, target_fps:
         is_still=False,
         source_path=abs_path,
         audio_path=audio_path,
+        audio_env=audio_env,
         src_size=(int(meta["src_w"]), int(meta["src_h"])),
         _temp_dir=tmp_dir,
     )
@@ -650,6 +689,15 @@ class AudioPlayer:
                 winsound.PlaySound(None, winsound.SND_PURGE)
             else:
                 winsound.PlaySound(self.wav_path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP)
+
+    def seek(self, pos_sec: float):
+        if self.mode != "mci" or self.muted or not self.wav_path:
+            return
+        pos_ms = int(round((pos_sec % self.duration) * 1000.0)) % max(1, self.length_ms)
+        if self.paused:
+            self._mci(f"seek {self.alias} to {pos_ms}")
+        else:
+            self._mci(f"play {self.alias} from {pos_ms} repeat")
 
     def toggle_mute(self, t_now: float) -> bool:
         if not self.wav_path:
