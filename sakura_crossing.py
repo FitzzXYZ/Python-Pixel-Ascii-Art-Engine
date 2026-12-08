@@ -1,4 +1,4 @@
-"""sakura_crossing.py — Cinematic 216x228 dot-matrix Kamakura crossing with synced audio."""
+"""sakura_crossing.py — Smooth 60 FPS resizable dot-matrix Kamakura crossing with synced audio."""
 
 import ctypes
 import math
@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image, ImageChops, ImageTk
 
 W, H = 216, 228
-FPS = 30
+FPS = 60
 LOOP = 23.24
 TWO_PI = 2.0 * math.pi
 OMEGA_LOOP = TWO_PI / LOOP
@@ -455,24 +455,44 @@ def pass_train(img, t, gold):
     return img
 
 
+_CANOPY_MESH_GRID = (6, 4)
+
+
 def sakura_and_glow(img, t, gold):
     """Periodic sakura breeze sway, god-rays, seamless drifting petals, bokeh & optical bloom."""
     p = t % LOOP
 
+    # Pillow C MESH canopy sway (~0.7 ms vs ~5.1 ms float32 bilinear) enables locked 60 FPS.
     sw_m = ASSETS["canopy_sway"]
-    dx_b = (0.58 * np.sin(t * (5.0 * OMEGA_LOOP) + YY[:104, :128] * 0.05) + 0.22 * np.sin(t * (10.0 * OMEGA_LOOP) + XX[:104, :128] * 0.08)) * sw_m
-    dy_b = 0.26 * np.cos(t * (4.0 * OMEGA_LOOP) + XX[:104, :128] * 0.06) * sw_m
-    sx = np.clip(XX[:104, :128] - dx_b, 0.0, 127.0)
-    sy = np.clip(YY[:104, :128] - dy_b, 0.0, 103.0)
-    ix0, iy0 = np.floor(sx).astype(np.int32), np.floor(sy).astype(np.int32)
-    ix1, iy1 = np.minimum(ix0 + 1, 127), np.minimum(iy0 + 1, 103)
-    fx, fy = (sx - ix0)[..., None], (sy - iy0)[..., None]
-    sub = img[:104, :128]
-    warped = (
-        (sub[iy0, ix0] * (1.0 - fx) + sub[iy0, ix1] * fx) * (1.0 - fy)
-        + (sub[iy1, ix0] * (1.0 - fx) + sub[iy1, ix1] * fx) * fy
-    )
-    img[:104, :128] = sub * (1.0 - sw_m[..., None]) + warped * sw_m[..., None]
+    cw, ch = 128, 104
+    nx, ny = _CANOPY_MESH_GRID
+    xs = [cw * i / nx for i in range(nx + 1)]
+    ys = [ch * j / ny for j in range(ny + 1)]
+    sxs, sys_l = [], []
+    for y in ys:
+        iy = min(ch - 1, int(y))
+        rx, ry = [], []
+        for x in xs:
+            m = float(sw_m[iy, min(cw - 1, int(x))])
+            dx = (0.58 * math.sin(t * (5.0 * OMEGA_LOOP) + y * 0.05) + 0.22 * math.sin(t * (10.0 * OMEGA_LOOP) + x * 0.08)) * m
+            dy = 0.26 * math.cos(t * (4.0 * OMEGA_LOOP) + x * 0.06) * m
+            rx.append(min(cw - 1.0, max(0.0, x - dx)))
+            ry.append(min(ch - 1.0, max(0.0, y - dy)))
+        sxs.append(rx)
+        sys_l.append(ry)
+    mesh = [
+        (
+            (int(xs[i]), int(ys[j]), int(xs[i + 1]), int(ys[j + 1])),
+            (sxs[j][i], sys_l[j][i], sxs[j + 1][i], sys_l[j + 1][i],
+             sxs[j + 1][i + 1], sys_l[j + 1][i + 1], sxs[j][i + 1], sys_l[j][i + 1]),
+        )
+        for j in range(ny)
+        for i in range(nx)
+    ]
+    sub_u8 = np.clip(img[:ch, :cw], 0.0, 255.0).astype(np.uint8)
+    w_f = np.asarray(Image.fromarray(sub_u8, "RGB").transform((cw, ch), Image.Transform.MESH, mesh, Image.Resampling.BILINEAR), dtype=np.float32)
+    m3 = sw_m[..., None]
+    img[:ch, :cw] = img[:ch, :cw] * (1.0 - m3) + w_f * m3
 
     breeze = np.sin(XX[184:] * 0.16 + YY[184:] * 0.11 - t * (8.0 * OMEGA_LOOP)) * np.cos(XX[184:] * 0.09 - YY[184:] * 0.14 + t * (5.0 * OMEGA_LOOP))
     img[184:] += (breeze * ASSETS["shadow_mask"])[..., None] * np.array([5.5, 5.5, 6.5], np.float32)
@@ -594,6 +614,45 @@ def _get_dot_tiles(cell):
     return tiles
 
 
+_DOT_SHADER_CACHE = {}
+
+
+def _get_sharp_dot_shader(dw: int, dh: int):
+    """Build cached crisp C 2-op dot aperture mask + shoulder LUT for any exact target resolution."""
+    dw = max(W * 2, int(dw))
+    dh = max(H * 2, int(dh))
+    key = (dw, dh)
+    cached = _DOT_SHADER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    yy, xx = np.mgrid[0:dh, 0:dw].astype(np.float32)
+    fx = ((xx + 0.5) * (W / dw)) % 1.0
+    fy = ((yy + 0.5) * (H / dh)) % 1.0
+    d2 = (fx - 0.375) ** 2 + (fy - 0.375) ** 2
+    g = np.clip(0.84 + (np.exp(-d2 / 0.13) - 0.32) * 0.68, 0.34, 1.0)
+    g_mean = float(g.mean())
+    g_u8 = np.clip(np.round(g * 255.0), 0, 255).astype(np.uint8)
+    g_rgb = Image.merge("RGB", (Image.fromarray(g_u8, "L"),) * 3)
+    xr = np.arange(256, dtype=np.float32) / 255.0
+    boost_x = np.where(xr < 0.72, xr / g_mean, 0.72 / g_mean + (1.0 - 0.72 / g_mean) * ((xr - 0.72) / 0.28))
+    boost_lut = np.clip(np.round(boost_x * 255.0), 0, 255).astype(np.uint8)
+    cached = (g_rgb, boost_lut, (dw, dh))
+    if len(_DOT_SHADER_CACHE) > 6:
+        _DOT_SHADER_CACHE.clear()
+    _DOT_SHADER_CACHE[key] = cached
+    return cached
+
+
+def to_dot_scaled_image(frame_rgb, dw: int, dh: int, shader=None):
+    """Ultra-fast 2-op C NEAREST + LED aperture multiply (~3 ms at 824x869, zero blur at any maximize size)."""
+    if shader is None:
+        shader = _get_sharp_dot_shader(dw, dh)
+    g_rgb, boost_lut, size = shader
+    u8 = frame_rgb.astype(np.uint8) if frame_rgb.dtype != np.uint8 else frame_rgb
+    hi = Image.fromarray(boost_lut[u8], "RGB").resize(size, Image.Resampling.NEAREST)
+    return ImageChops.multiply(hi, g_rgb)
+
+
 def to_dot_image(frame_rgb, cell, tiles=None):
     """Fast Pillow C-accelerated luminance-preserving dot-matrix image."""
     if tiles is None:
@@ -621,13 +680,29 @@ def render_frame(t, buf=None):
     return sakura_crossing(buf, t, gold_at(t))
 
 
+def _fit_sharp_size(avail_w: int, avail_h: int) -> tuple[int, int]:
+    """Fit exact 216:228 aspect ratio inside window, snapping to exact integer dot cell when within 12px."""
+    aw, ah = max(W * 2, int(avail_w)), max(H * 2, int(avail_h))
+    if aw / ah >= W / H:
+        dh = ah
+        dw = int(round(dh * W / H))
+    else:
+        dw = aw
+        dh = int(round(dw * H / W))
+    nearest_c = round(dh / H)
+    if 2 <= nearest_c <= 8 and nearest_c * H <= ah and nearest_c * W <= aw and (dh - nearest_c * H) <= 12:
+        return W * nearest_c, H * nearest_c
+    return dw, dh
+
+
 def self_check():
-    _ = to_dot_image(render_frame(0.1), 4)
+    _ = to_dot_scaled_image(render_frame(0.1), 824, 869)
     times = (0.4, 4.3, 11.4, 14.2, 17.6)
     buf = np.empty((H, W, 3), dtype=np.float32)
+    shader_max = _get_sharp_dot_shader(824, 869)
     t0 = time.perf_counter()
     frames = [render_frame(ts, buf).copy() for ts in times]
-    _ = [to_dot_image(f, 4) for f in frames]
+    dots_max = [to_dot_scaled_image(f, 824, 869, shader_max) for f in frames]
     elapsed = (time.perf_counter() - t0) / len(times)
 
     for f in frames:
@@ -641,9 +716,11 @@ def self_check():
     assert np.mean(np.abs(f_dusk_trn[115:150, 82:146] - f_sun[115:150, 82:146])) > 30.0, "dusk train not visible"
     assert np.mean(np.abs(render_frame(LOOP - 0.01) - render_frame(0.0))) < 1.2, "loop wrap discontinuity"
     assert ASSETS["audio_path"] is not None, "sakura_audio.wav missing"
+    assert dots_max[-1].size == (824, 869)
     dots = to_dot_matrix(f_trn, 4)
     assert dots.shape == (H * 4, W * 4, 3) and dots.dtype == np.uint8
-    print(f"self_check ok: {1.0 / max(elapsed, 1e-6):.1f} full-pipeline fps ({elapsed * 1000:.1f} ms/frame @ cell=4)")
+    assert _fit_sharp_size(1536, 866) == (820, 866)
+    print(f"self_check ok: {1.0 / max(elapsed, 1e-6):.1f} full-pipeline fps @ 824x869 ({elapsed * 1000:.1f} ms/frame)")
 
 
 def main():
@@ -656,29 +733,62 @@ def main():
     except Exception:
         pass
 
+    # Enable 1ms Windows timer precision so Tkinter 60 FPS pacing hits true 60 FPS instead of 42 FPS.
+    winmm = None
+    try:
+        winmm = ctypes.windll.winmm
+        winmm.timeBeginPeriod(1)
+    except Exception:
+        winmm = None
+
     muted = "--mute" in sys.argv
-    print(f"drawing {W}x{H} dots at {FPS} fps", flush=True)
+    start_max = "--max" in sys.argv
+    print(f"drawing {W}x{H} dots at {FPS} fps (resizable + maximize + F11 fullscreen)", flush=True)
     root = tk.Tk()
     root.title("sakura_crossing.py")
     root.configure(bg="#090b0f")
-    root.resizable(False, False)
+    root.resizable(True, True)
+    root.minsize(W * 2, H * 2 + 26)
 
     scr_h = root.winfo_screenheight()
-    cell = 5 if scr_h >= 1260 else (4 if scr_h >= 980 else 3)
-    tiles = _get_dot_tiles(cell)
+    init_cell = 5 if scr_h >= 1260 else (4 if scr_h >= 980 else 3)
+    init_w, init_h = W * init_cell, H * init_cell
+    if start_max:
+        try:
+            root.state("zoomed")
+        except Exception:
+            pass
 
-    photo = ImageTk.PhotoImage(Image.new("RGB", (W * cell, H * cell)))
-    canvas = tk.Label(root, image=photo, bd=0, bg="#090b0f", highlightthickness=0)
+    stage = tk.Frame(root, bg="#090b0f", bd=0, highlightthickness=0)
+    stage.pack(expand=True, fill="both")
+
+    photo = ImageTk.PhotoImage(Image.new("RGB", (init_w, init_h)))
+    canvas = tk.Label(stage, image=photo, bd=0, bg="#090b0f", highlightthickness=0)
     canvas.image = photo
-    canvas.pack()
+    canvas.pack(expand=True)
 
     audio = AudioPlayer(ASSETS["audio_path"], muted=muted)
-    state = {"t": 0.0, "last_wall": time.perf_counter(), "fps_cnt": 0, "fps_t0": time.perf_counter(), "fps_now": FPS}
+    state = {
+        "t": 0.0,
+        "last_wall": time.perf_counter(),
+        "next_tick": time.perf_counter(),
+        "fps_cnt": 0,
+        "fps_t0": time.perf_counter(),
+        "fps_now": FPS,
+        "disp": (init_w, init_h),
+        "pending_disp": None,
+        "resize_after": None,
+        "shader": _get_sharp_dot_shader(init_w, init_h),
+        "photo": photo,
+        "fullscreen": False,
+        "closed": False,
+    }
 
     def status_text():
+        dw, dh = state["disp"]
         a_str = "   [M] ♪" if not audio.muted else "   [M] muted"
         p_str = "   paused" if audio.paused else ""
-        return f"{W}x{H} dots   {state['fps_now']} fps{a_str}{p_str}"
+        return f"{W}x{H} -> {dw}x{dh} sharp   {state['fps_now']} fps   [F11] Fullscreen{a_str}{p_str}"
 
     status = tk.Label(
         root,
@@ -692,7 +802,40 @@ def main():
     )
     status.pack(fill="x")
 
+    def apply_resize():
+        state["resize_after"] = None
+        new_sz = state["pending_disp"]
+        if state["closed"] or not new_sz or new_sz == state["disp"]:
+            return
+        dw, dh = new_sz
+        state["disp"] = (dw, dh)
+        state["shader"] = _get_sharp_dot_shader(dw, dh)
+        p_new = ImageTk.PhotoImage(Image.new("RGB", (dw, dh)))
+        state["photo"] = p_new
+        canvas.configure(image=p_new)
+        canvas.image = p_new
+        status.configure(text=status_text())
+
+    def on_stage_configure(event):
+        if state["closed"] or event.width < 100 or event.height < 100:
+            return
+        target = _fit_sharp_size(event.width, event.height)
+        if target != state["disp"]:
+            state["pending_disp"] = target
+            if state["resize_after"] is not None:
+                root.after_cancel(state["resize_after"])
+            state["resize_after"] = root.after(35, apply_resize)
+
+    stage.bind("<Configure>", on_stage_configure)
+
+    def toggle_fullscreen(_e=None):
+        state["fullscreen"] = not state["fullscreen"]
+        root.attributes("-fullscreen", state["fullscreen"])
+
     def close_app(_e=None):
+        if state["closed"]:
+            return
+        state["closed"] = True
         audio.stop()
         root.destroy()
 
@@ -702,11 +845,14 @@ def main():
 
     def on_pause(_e=None):
         audio.set_paused(not audio.paused, state["t"])
-        state["last_wall"] = time.perf_counter()
+        now_p = time.perf_counter()
+        state["last_wall"] = now_p
+        state["next_tick"] = now_p
         status.configure(text=status_text())
 
     root.protocol("WM_DELETE_WINDOW", close_app)
-    root.bind("<Escape>", close_app)
+    root.bind("<Escape>", lambda e: toggle_fullscreen() if state["fullscreen"] else close_app())
+    root.bind("<F11>", toggle_fullscreen)
     root.bind("q", close_app)
     root.bind("m", on_mute)
     root.bind("<space>", on_pause)
@@ -714,6 +860,8 @@ def main():
     frame_buf = np.empty((H, W, 3), dtype=np.float32)
 
     def tick():
+        if state["closed"]:
+            return
         t_frame = time.perf_counter()
         if not audio.paused:
             pos_aud = audio.position_sec()
@@ -723,7 +871,9 @@ def main():
                 state["t"] = (state["t"] + (t_frame - state["last_wall"])) % LOOP
         state["last_wall"] = t_frame
 
-        photo.paste(to_dot_image(render_frame(state["t"], frame_buf), cell, tiles))
+        dw, dh = state["disp"]
+        im = to_dot_scaled_image(render_frame(state["t"], frame_buf), dw, dh, state["shader"])
+        state["photo"].paste(im)
 
         state["fps_cnt"] += 1
         if t_frame - state["fps_t0"] >= 0.5:
@@ -731,15 +881,27 @@ def main():
             status.configure(text=status_text())
             state["fps_t0"], state["fps_cnt"] = t_frame, 0
 
-        spent_ms = (time.perf_counter() - t_frame) * 1000.0
-        delay = max(1, int(round(1000.0 / FPS - spent_ms)))
+        # Deadline-paced 60 Hz scheduler (tolerates minor OS wakeup jitter without half-frame stall).
+        step = 1.0 / FPS
+        now_end = time.perf_counter()
+        if state["next_tick"] < now_end - step:
+            state["next_tick"] = now_end
+        else:
+            state["next_tick"] += step
+        delay = max(1, int((state["next_tick"] - now_end) * 1000.0 - 0.5))
         root.after(delay, tick)
 
     try:
         tick()
         root.mainloop()
     finally:
+        state["closed"] = True
         audio.stop()
+        if winmm is not None:
+            try:
+                winmm.timeEndPeriod(1)
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
